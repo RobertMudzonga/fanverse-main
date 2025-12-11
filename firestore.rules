@@ -1,0 +1,465 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ===================================================================
+    // HELPER FUNCTIONS
+    // ===================================================================
+    
+    /**
+     * Check if user is authenticated
+     */
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    /**
+     * Check if user is the owner of a resource
+     */
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    /**
+     * Check if user is an admin
+     */
+    function isAdmin() {
+      return isAuthenticated() && request.auth.token.admin == true;
+    }
+    
+    /**
+     * Check if user is a participant in a DM
+     */
+    function isDMParticipant(dmId) {
+      return isAuthenticated() && 
+             request.auth.uid in get(/databases/$(database)/documents/dms/$(dmId)).data.participants;
+    }
+    
+    // ===================================================================
+    // 1. USER PROFILES (Collection: users)
+    // ===================================================================
+    // Users can read any user profile (for displaying usernames, avatars)
+    // Users can only create/update/delete their own profile
+    // Profile is created during sign-up via Firebase Authentication
+    
+    match /users/{userId} {
+      // Allow anyone (including guest users) to read user profiles
+      // This enables displaying usernames, avatars in public chats, comments, etc.
+      // Guest users need this to see who posted messages in public match chats
+      allow read: if true;
+      
+      // Users can only create their own profile (during sign-up)
+      // Document ID must match authenticated user's UID
+      // uid field is optional (document ID already identifies the user)
+      allow create: if isAuthenticated() && isOwner(userId) &&
+                    (request.resource.data.uid == userId || 
+                     !('uid' in request.resource.data));
+      
+      // Users can only update their own profile
+      // Allow merge operations (setDoc with merge: true)
+      allow update: if isAuthenticated() && isOwner(userId);
+      
+      // Users can only delete their own profile
+      allow delete: if isAuthenticated() && isOwner(userId);
+    }
+    
+    // ===================================================================
+    // 2. MATCH CHATS (Collection: matchChats)
+    // ===================================================================
+    // Match chats are public chat rooms for specific fixtures/matches
+    // Any authenticated user can read match chat metadata
+    // Any authenticated user can create messages in match chats
+    // Users can only modify their own messages and participant settings
+    
+    match /matchChats/{chatId} {
+      // Allow anyone (including guest users) to read match chat metadata
+      // This enables listing available match chats and displaying chat info
+      allow read: if true;
+      
+      // Allow authenticated users to create match chats
+      // This is typically done by the app when a new fixture is available
+      allow create: if isAuthenticated();
+      
+      // Allow authenticated users to update match chat metadata
+      // This enables updating lastMessage, lastMessageAt, participantCount
+      allow update: if isAuthenticated();
+      
+      // Prevent deletion of match chats (or restrict to admin)
+      allow delete: if isAdmin();
+      
+      // =================================================================
+      // 2a. MATCH CHAT MESSAGES (Subcollection: messages)
+      // =================================================================
+      // Messages in match chats are public to all authenticated users
+      // Users can create messages, but only modify/delete their own
+      
+      match /messages/{messageId} {
+        // Anyone (including guest users) can read messages in match chats
+        // This allows guest users to view public match discussions
+        allow read: if true;
+        
+        // Any authenticated user can create messages
+        // Ensure the userId in the message matches the authenticated user
+        allow create: if isAuthenticated() && 
+                      request.resource.data.userId == request.auth.uid;
+        
+        // Users can only update their own messages
+        // This enables editing message content or updating status
+        allow update: if isAuthenticated() && 
+                     resource.data.userId == request.auth.uid;
+        
+        // Users can only delete their own messages
+        allow delete: if isAuthenticated() && 
+                     resource.data.userId == request.auth.uid;
+      }
+      
+      // =================================================================
+      // 2b. MATCH CHAT PARTICIPANTS (Subcollection: participants)
+      // =================================================================
+      // Participants track who has joined a match chat and their preferences
+      // Users can read any participant info, but only modify their own settings
+      
+      match /participants/{participantUserId} {
+        // Allow authenticated users to read participant info
+        // This enables displaying participant lists and preferences
+        allow read: if isAuthenticated();
+        
+        // Users can create their own participant entry (when joining a chat)
+        allow create: if isAuthenticated() && 
+                     isOwner(participantUserId) &&
+                     request.resource.data.userId == request.auth.uid;
+        
+        // Users can only update their own participant settings
+        // This enables updating muteBot, notifyGoals, etc.
+        allow update: if isAuthenticated() && 
+                     isOwner(participantUserId) &&
+                     resource.data.userId == request.auth.uid;
+        
+        // Users can delete their own participant entry (when leaving a chat)
+        allow delete: if isAuthenticated() && 
+                     isOwner(participantUserId);
+      }
+    }
+    
+    // ===================================================================
+    // 3. DIRECT MESSAGES (Collection: dms)
+    // ===================================================================
+    // DMs are private conversations between two users
+    // Only participants can read/write DM threads and messages
+    // DM ID format: dm_{smallerUserId}_{largerUserId}
+    
+    match /dms/{dmId} {
+      // Only participants can read DM thread metadata
+      allow read: if isAuthenticated() && 
+                 request.auth.uid in resource.data.participants;
+      
+      // Allow authenticated users to create DM threads
+      // Ensure the creator is in the participants array
+      allow create: if isAuthenticated() && 
+                  request.auth.uid in request.resource.data.participants;
+      
+      // Only participants can update DM thread metadata
+      // This enables updating lastMessage, lastMessageAt
+      allow update: if isAuthenticated() && 
+                   request.auth.uid in resource.data.participants;
+      
+      // Prevent deletion of DM threads (or restrict to participants)
+      allow delete: if false; // DMs should not be deleted, only archived if needed
+      
+      // =================================================================
+      // 3a. DM MESSAGES (Subcollection: messages)
+      // =================================================================
+      // Messages in DMs are private to the participants
+      // Only participants can read/create messages
+      // Users can only modify/delete their own messages
+      
+      match /messages/{messageId} {
+        // Only participants can read DM messages
+        allow read: if isDMParticipant(dmId);
+        
+        // Only participants can create messages
+        // Ensure the userId in the message matches the authenticated user
+        allow create: if isDMParticipant(dmId) && 
+                     request.resource.data.userId == request.auth.uid;
+        
+        // Users can only update their own messages
+        allow update: if isDMParticipant(dmId) && 
+                     resource.data.userId == request.auth.uid;
+        
+        // Users can only delete their own messages
+        allow delete: if isDMParticipant(dmId) && 
+                     resource.data.userId == request.auth.uid;
+      }
+    }
+    
+    // ===================================================================
+    // 4. PREDICTIONS (Collection: predictions)
+    // ===================================================================
+    // User predictions for match outcomes
+    // Users can read all predictions (for leaderboard, comparison)
+    // Users can only create/update/delete their own predictions
+    
+    match /predictions/{predictionId} {
+      // Allow anyone (including guest users) to read predictions
+      // This enables leaderboard calculations and comparison features
+      // Guest users can view predictions to see what others predicted
+      allow read: if true;
+      
+      // Users can create predictions, but must set their own userId
+      allow create: if isAuthenticated() && 
+                   request.resource.data.userId == request.auth.uid;
+      
+      // Users can only update their own predictions
+      // This enables editing predictions before match starts
+      allow update: if isAuthenticated() && 
+                   resource.data.userId == request.auth.uid;
+      
+      // Users can only delete their own predictions
+      allow delete: if isAuthenticated() && 
+                   resource.data.userId == request.auth.uid;
+    }
+    
+    // ===================================================================
+    // 5. LEADERBOARD (Collection: leaderboard)
+    // ===================================================================
+    // Leaderboard entries showing user prediction scores
+    // All authenticated users can read leaderboard
+    // Write access restricted to prevent manipulation
+    // Typically updated by backend/Cloud Functions after match results
+    
+    match /leaderboard/{userId} {
+      // Allow anyone (including guest users) to read leaderboard entries
+      // This enables displaying leaderboard rankings publicly
+      allow read: if true;
+      
+      // Prevent direct writes by users
+      // Leaderboard should be updated by backend/Cloud Functions only
+      // Optionally allow admin writes for manual corrections
+      allow create: if isAdmin();
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+    
+    // ===================================================================
+    // 6. NOTIFICATIONS (Collection: notifications)
+    // ===================================================================
+    // User notifications for various events
+    // Users can only read their own notifications
+    // Write access typically restricted to backend/Cloud Functions
+    
+    match /notifications/{notificationId} {
+      // Users can only read their own notifications
+      allow read: if isAuthenticated() && 
+                 resource.data.userId == request.auth.uid;
+      
+      // Prevent users from creating notifications
+      // Notifications should be created by backend/Cloud Functions
+      allow create: if isAdmin();
+      
+      // Users can update their own notifications (e.g., mark as read)
+      allow update: if isAuthenticated() && 
+                  resource.data.userId == request.auth.uid;
+      
+      // Users can delete their own notifications
+      allow delete: if isAuthenticated() && 
+                   resource.data.userId == request.auth.uid;
+    }
+    
+    // ===================================================================
+    // 7. BLOG POSTS (Collection: blogPosts)
+    // ===================================================================
+    // Blog posts created by users
+    // Authenticated users can read all posts
+    // Users can only create/update/delete their own posts
+    
+    match /blogPosts/{postId} {
+      // Allow anyone (including guest users) to read published blog posts
+      // Only published posts are accessible to guests
+      allow read: if resource.data.published == true || !('published' in resource.data);
+      
+      // Users can create blog posts, but must set their own authorId
+      allow create: if isAuthenticated() && 
+                   request.resource.data.authorId == request.auth.uid;
+      
+      // Users can update their own blog posts
+      // OR any authenticated user can update likes/comments counts (for like/comment operations)
+      // We allow this by checking that only likes/comments fields are being modified
+      allow update: if isAuthenticated() && 
+                   (resource.data.authorId == request.auth.uid ||
+                    // Allow updating likes/comments counts - verify other critical fields unchanged
+                    (request.resource.data.title == resource.data.title &&
+                     request.resource.data.summary == resource.data.summary &&
+                     request.resource.data.authorId == resource.data.authorId &&
+                     request.resource.data.category == resource.data.category &&
+                     request.resource.data.published == resource.data.published &&
+                     request.resource.data.likes is int &&
+                     request.resource.data.comments is int));
+      
+      // Users can only delete their own blog posts
+      allow delete: if isAuthenticated() && 
+                   resource.data.authorId == request.auth.uid;
+      
+      // =================================================================
+      // 7a. BLOG POST COMMENTS (Subcollection: comments)
+      // =================================================================
+      // Comments on blog posts
+      // Authenticated users can read all comments
+      // Users can create comments and modify/delete their own
+      
+      match /comments/{commentId} {
+        // Allow authenticated users to read all comments
+        allow read: if isAuthenticated();
+        
+        // Users can create comments
+        allow create: if isAuthenticated();
+        
+        // Users can only update their own comments
+        allow update: if isAuthenticated() && 
+                     resource.data.authorId == request.auth.uid;
+        
+        // Users can delete their own comments
+        // Post authors can also delete comments on their posts
+        allow delete: if isAuthenticated() && 
+                     (resource.data.authorId == request.auth.uid ||
+                      get(/databases/$(database)/documents/blogPosts/$(postId)).data.authorId == request.auth.uid);
+      }
+      
+      // =================================================================
+      // 7b. BLOG POST LIKES (Subcollection: likes)
+      // =================================================================
+      // Likes on blog posts
+      // Users can read all likes and create/delete their own likes
+      
+      match /likes/{likeId} {
+        // Allow authenticated users to read all likes
+        allow read: if isAuthenticated();
+        
+        // Users can create likes
+        // Ensure the userId in the like matches the authenticated user
+        allow create: if isAuthenticated() && 
+                     request.resource.data.userId == request.auth.uid;
+        
+        // Users can only delete their own likes
+        allow delete: if isAuthenticated() && 
+                     resource.data.userId == request.auth.uid;
+      }
+    }
+    
+    // ===================================================================
+    // 8. NEWS COMMENTS (Collection: newsComments)
+    // ===================================================================
+    // Comments on news articles
+    // Authenticated users can read all comments
+    // Users can create comments and modify/delete their own
+    
+    match /newsComments/{commentId} {
+      // Allow authenticated users to read all news comments
+      allow read: if isAuthenticated();
+      
+      // Users can create news comments
+      allow create: if isAuthenticated();
+      
+      // Users can only update their own comments
+      allow update: if isAuthenticated() && 
+                   resource.data.userId == request.auth.uid;
+      
+      // Users can only delete their own comments
+      allow delete: if isAuthenticated() && 
+                   resource.data.userId == request.auth.uid;
+    }
+    
+    // ===================================================================
+    // 9. PUBLIC DATA (Collections: Teams, Leagues)
+    // ===================================================================
+    // Public reference data for teams and leagues
+    // All users (including unauthenticated) can read
+    // Only admins can write
+    
+    match /Teams/{teamId} {
+      // Allow public read access to team data
+      allow read: if true;
+      
+      // Only admins can write team data
+      allow write: if isAdmin();
+    }
+    
+    match /Leagues/{leagueId} {
+      // Allow public read access to league data
+      allow read: if true;
+      
+      // Only admins can write league data
+      allow write: if isAdmin();
+    }
+    
+    // ===================================================================
+    // 10. LEGACY POSTS COLLECTION (Collection: Posts)
+    // ===================================================================
+    // Legacy collection for blog posts (kept for backward compatibility)
+    // If your app uses blogPosts, this can be removed
+    // Otherwise, maintain the same rules as blogPosts
+    
+    match /Posts/{postId} {
+      // Allow authenticated users to read all posts
+      allow read: if isAuthenticated();
+      
+      // Users can create posts, but must set their own authorUid
+      allow create: if isAuthenticated() && 
+                   request.resource.data.authorUid == request.auth.uid;
+      
+      // Users can only update their own posts
+      allow update: if isAuthenticated() && 
+                   resource.data.authorUid == request.auth.uid;
+      
+      // Users can only delete their own posts
+      allow delete: if isAuthenticated() && 
+                   resource.data.authorUid == request.auth.uid;
+    }
+    
+    // ===================================================================
+    // 11. API CACHE (Collection: apiCache)
+    // ===================================================================
+    // Cache for external API responses
+    // Read access for authenticated users
+    // Write access restricted to backend/Cloud Functions
+    
+    match /apiCache/{cacheId} {
+      // Allow authenticated users to read cached API responses
+      allow read: if isAuthenticated();
+      
+      // Prevent user writes to cache
+      // Cache should be managed by backend/Cloud Functions only
+      allow write: if isAdmin();
+    }
+    
+    // ===================================================================
+    // 12. FAVORITES (Collection: favorites)
+    // ===================================================================
+    // User favorites for teams, leagues, players, matches
+    // Users can only read/write their own favorites
+    
+    match /favorites/{userId} {
+      // Users can only read their own favorites
+      allow read: if isAuthenticated() && isOwner(userId);
+      
+      // Users can only write their own favorites
+      allow write: if isAuthenticated() && isOwner(userId);
+    }
+    
+    // ===================================================================
+    // 13. COMMUNITY HIGHLIGHTS (Collection: communityHighlights)
+    // ===================================================================
+    // Community highlights/featured content
+    // Authenticated users can read
+    // Write access restricted to backend/admin
+    
+    match /communityHighlights/{highlightId} {
+      // Allow anyone (including guest users) to read community highlights
+      allow read: if true;
+      
+      // Prevent user writes
+      // Highlights should be managed by backend/admin only
+      allow write: if isAdmin();
+    }
+    
+  } // Closes: match /databases/{database}/documents
+} // Closes: service cloud.firestore

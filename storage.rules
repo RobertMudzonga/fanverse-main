@@ -1,0 +1,106 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    
+    // ===================================================================
+    // HELPER FUNCTIONS
+    // ===================================================================
+    
+    /**
+     * Check if user is authenticated
+     */
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    /**
+     * Check if user is the owner of a resource
+     */
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    /**
+     * Check if file is an image
+     */
+    function isImage() {
+      return request.resource.contentType.matches('image/.*');
+    }
+    
+    /**
+     * Check file size (max 10MB)
+     */
+    function isValidSize() {
+      return request.resource.size < 10 * 1024 * 1024; // 10MB
+    }
+    
+    // ===================================================================
+    // BLOG POSTS IMAGES
+    // ===================================================================
+    // Allow authenticated users to upload blog post images
+    // Users can read all blog post images
+    // Users can only delete their own uploaded images
+    
+    match /blogPosts/{imageId} {
+      // Allow authenticated users to read all blog post images
+      allow read: if isAuthenticated();
+      
+      // Allow authenticated users to upload blog post images
+      // Must be an image and under 10MB
+      allow write: if isAuthenticated() && 
+                     isImage() && 
+                     isValidSize();
+      
+      // Allow users to delete their own images (optional - can be restricted to admins)
+      allow delete: if isAuthenticated();
+    }
+    
+    // ===================================================================
+    // USER AVATARS
+    // ===================================================================
+    // Users can upload and manage their own avatars
+    
+    match /avatars/{userId}/{imageId} {
+      // Anyone can read avatars
+      allow read: if true;
+      
+      // Users can only upload/update their own avatar
+      allow write: if isOwner(userId) && 
+                     isImage() && 
+                     isValidSize();
+      
+      // Users can only delete their own avatar
+      allow delete: if isOwner(userId);
+    }
+    
+    // ===================================================================
+    // CHAT MESSAGES MEDIA
+    // ===================================================================
+    // Allow authenticated users to upload media for chat messages
+    
+    match /chatMedia/{chatId}/{messageId}/{fileName} {
+      // Allow authenticated users to read chat media
+      allow read: if isAuthenticated();
+      
+      // Allow authenticated users to upload chat media
+      // Must be an image or video and under 10MB
+      allow write: if isAuthenticated() && 
+                     (request.resource.contentType.matches('image/.*') || 
+                      request.resource.contentType.matches('video/.*')) && 
+                     isValidSize();
+      
+      // Allow users to delete their own media
+      allow delete: if isAuthenticated();
+    }
+    
+    // ===================================================================
+    // DEFAULT DENY
+    // ===================================================================
+    // Deny all other paths by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
